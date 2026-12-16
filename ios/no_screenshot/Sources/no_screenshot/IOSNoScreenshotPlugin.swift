@@ -7,7 +7,10 @@ import UIKit
 public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, FlutterSceneLifeCycleDelegate {
     private var screenPrevent = UITextField()
     private var screenImage: UIImageView? = nil
-    private weak var attachedWindow: UIWindow? = nil
+    private let hostWindowProvider: () -> UIWindow?
+    private var hostWindow: UIWindow? { hostWindowProvider() }
+    private weak var protectedWindow: UIWindow?
+    private weak var secureContainer: CALayer?
     private static var methodChannel: FlutterMethodChannel? = nil
     private static var eventChannel: FlutterEventChannel? = nil
     // The prevention claim owned by the plain screenshotOff()/screenshotOn()
@@ -54,7 +57,8 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private static let eventChannelName = "com.flutterplaza.no_screenshot_streams"
     private static let screenshotPathPlaceholder = "screenshot_path_placeholder"
 
-    override init() {
+    init(hostWindowProvider: @escaping () -> UIWindow?) {
+        self.hostWindowProvider = hostWindowProvider
         super.init()
         fetchPersistedState()
     }
@@ -63,7 +67,10 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         methodChannel = FlutterMethodChannel(name: methodChannelName, binaryMessenger: registrar.messenger())
         eventChannel = FlutterEventChannel(name: eventChannelName, binaryMessenger: registrar.messenger())
 
-        let instance = IOSNoScreenshotPlugin()
+        let instance = IOSNoScreenshotPlugin { [weak registrar] in
+            // A native dialog can become key. Only target this engine's own Flutter window.
+            registrar?.viewController?.viewIfLoaded?.window
+        }
 
         registrar.addMethodCallDelegate(instance, channel: methodChannel!)
         eventChannel?.setStreamHandler(instance)
@@ -83,59 +90,63 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         return false
     }()
 
-    // Returns whether the window may be recorded as attached: true when the
-    // secure field was installed (or intentionally skipped on a macOS host,
-    // where overlays still need the window), false when the reparenting
-    // could not happen yet — e.g. the window's layer is not hosted by the
-    // render server during early startup — so the caller retries later.
-    private func configurePreventionScreenshot(window: UIWindow) -> Bool {
-        guard !IOSNoScreenshotPlugin.isiOSAppOnMac else { return true }
-        guard let rootLayer = window.layer.superlayer else { return false }
-        guard screenPrevent.layer.superlayer == nil else { return true }
-
-        screenPrevent.semanticContentAttribute = .forceLeftToRight  // RTL fix
-        screenPrevent.textAlignment = .left                         // RTL fix
-
-        // Briefly add to the window so UIKit creates the text field's
-        // internal sublayer hierarchy, then force a layout pass and
-        // immediately remove so screenPrevent is NOT a subview of window.
-        // This avoids a circular view-hierarchy that causes EXC_BAD_ACCESS
-        // (stack overflow in _collectExistingTraitCollectionsForTraitTracking)
-        // on iOS 26+.
-        window.addSubview(screenPrevent)
-        screenPrevent.layoutIfNeeded()
-        screenPrevent.removeFromSuperview()
-
-        // Keep the layer at the origin so reparenting window.layer
-        // does not shift the app content.
-        screenPrevent.layer.frame = .zero
-
-        rootLayer.addSublayer(screenPrevent.layer)
-        if #available(iOS 17.0, *) {
-            screenPrevent.layer.sublayers?.last?.addSublayer(window.layer)
-        } else {
-            screenPrevent.layer.sublayers?.first?.addSublayer(window.layer)
+    private func enablePreventScreenshot() -> Bool {
+        let window = hostWindow
+        if let window = window,
+           window === protectedWindow,
+           let container = secureContainer,
+           window.layer.superlayer === container {
+            return true
         }
+        disablePreventScreenshot()
+        // Flutter may not have a window or a hosted layer yet. Retry on activation
+        // or the next explicit request, without falling back to the key window.
+        guard let window = window, let rootLayer = window.layer.superlayer else { return false }
+
+        let field = UITextField()
+        field.semanticContentAttribute = .forceLeftToRight  // RTL fix
+        field.textAlignment = .left
+        field.isSecureTextEntry = true
+
+        // Create the secure canvas, but don't leave the field in the view tree:
+        // it must not be a subview of the window whose layer it will contain.
+        window.addSubview(field)
+        field.layoutIfNeeded()
+        field.removeFromSuperview()
+        let candidate: CALayer?
+        if #available(iOS 17.0, *) {
+            candidate = field.layer.sublayers?.last
+        } else {
+            candidate = field.layer.sublayers?.first
+        }
+        guard let container = candidate else { return false }
+
+        field.layer.frame = .zero
+        // Leave an anchor at the original position so disabling restores the stacking order.
+        rootLayer.insertSublayer(field.layer, below: window.layer)
+        container.addSublayer(window.layer)
+        screenPrevent = field
+        secureContainer = container
+        protectedWindow = window
         return true
     }
 
-    private func enablePreventScreenshot() {
-        // Attach lazily: under the UIScene lifecycle the plugin registers
-        // before the scene activates, and if the host app's scene delegate
-        // does not forward lifecycle events (custom SceneDelegate that is
-        // not a FlutterSceneDelegate), no attach ever happens through
-        // lifecycle callbacks. A method call proves the engine is running,
-        // so attach here instead of silently protecting nothing (#105).
-        attachWindowIfNeeded()
-        screenPrevent.isSecureTextEntry = true
-    }
-
     private func disablePreventScreenshot() {
+        // Move only a layer we still own; UIKit may already have moved the window.
+        if let window = protectedWindow,
+           let container = secureContainer,
+           window.layer.superlayer === container,
+           let rootLayer = screenPrevent.layer.superlayer {
+            rootLayer.insertSublayer(window.layer, below: screenPrevent.layer)
+        }
+        screenPrevent.layer.removeFromSuperlayer()
         screenPrevent.isSecureTextEntry = false
+        secureContainer = nil
+        protectedWindow = nil
     }
 
     private func enableImageScreen(named: String) {
-        guard let window = attachedWindow else { return }
+        guard let window = hostWindow else { return }
         let imageView = UIImageView(frame: window.bounds)
         imageView.image = UIImage(named: named)
         imageView.isUserInteractionEnabled = false
@@ -328,21 +339,15 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         isImageOverlayModeEnabled || isBlurOverlayModeEnabled || isColorOverlayModeEnabled
     }
 
-    // Recomputes the effective prevention state from both claims and drives
-    // the secure field accordingly. Attaches lazily first so overlays keep
-    // their window on macOS hosts, where the clamp forces effective false
-    // and the enable path (with its own lazy attach) is never taken (#107).
     @discardableResult
     private func applyEffectivePrevention() -> Bool {
-        attachWindowIfNeeded()
         IOSNoScreenshotPlugin.preventScreenShot =
             IOSNoScreenshotPlugin.independentPrevention || overlayClaim
-        if IOSNoScreenshotPlugin.preventScreenShot {
-            enablePreventScreenshot()
-        } else {
+        guard IOSNoScreenshotPlugin.preventScreenShot else {
             disablePreventScreenshot()
+            return false
         }
-        return attachedWindow != nil
+        return enablePreventScreenshot()
     }
 
     // Returns whether protection actually engaged. The requested claim is
@@ -418,7 +423,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private static let ciContext = CIContext()
 
     private func enableBlurScreen(radius: Double) {
-        guard let window = attachedWindow else { return }
+        guard let window = hostWindow else { return }
 
         // Capture the current window content as a snapshot.
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
@@ -549,7 +554,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     }
 
     private func enableColorScreen(color: Int) {
-        guard let window = attachedWindow else { return }
+        guard let window = hostWindow else { return }
         let a = CGFloat((color >> 24) & 0xFF) / 255.0
         let r = CGFloat((color >> 16) & 0xFF) / 255.0
         let g = CGFloat((color >> 8) & 0xFF) / 255.0
@@ -582,14 +587,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // MARK: - Screen Recording Detection
 
     private var isScreenCaptured: Bool {
-        if let windowScene = attachedWindow?.windowScene {
-            return windowScene.screen.isCaptured
-        }
-        if let windowScene = UIApplication.shared.connectedScenes
-            .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene {
-            return windowScene.screen.isCaptured
-        }
-        return false
+        hostWindow?.windowScene?.screen.isCaptured ?? false
     }
 
     private func startRecordingListening() {
@@ -680,75 +678,6 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         }
     }
 
-    private func attachWindowIfNeeded() {
-        var activeWindow: UIWindow?
-
-        // Prefer the foreground-active scene, but fall back to a
-        // foreground-inactive one: during startup (or when a method call
-        // arrives before activation completes) the scene is still
-        // .foregroundInactive even though its key window already exists.
-        // Assumes a single Flutter scene: with multiple connected scenes
-        // (iPad Split View / Stage Manager) this picks the first match,
-        // not necessarily the scene hosting the calling engine.
-        let scenes = UIApplication.shared.connectedScenes
-        let windowScene =
-            (scenes.first(where: { $0.activationState == .foregroundActive })
-                ?? scenes.first(where: { $0.activationState == .foregroundInactive }))
-            as? UIWindowScene
-        if let windowScene = windowScene {
-            if #available(iOS 15.0, *) {
-                activeWindow = windowScene.keyWindow
-            } else {
-                activeWindow = windowScene.windows.first(where: { $0.isKeyWindow })
-            }
-        }
-
-        guard let window = activeWindow else {
-            print("❗️No active window found.")
-            return
-        }
-
-        // Skip re-configuration if already attached to this window.
-        if window === attachedWindow {
-            return
-        }
-
-        // Clean up old state before re-attaching to a new window.
-        if isImageOverlayModeEnabled {
-            disableImageScreen()
-        }
-        if isBlurOverlayModeEnabled {
-            disableBlurScreen()
-        }
-        if isColorOverlayModeEnabled {
-            disableColorScreen()
-        }
-        disablePreventScreenshot()
-
-        // Undo previous layer reparenting: move the old window's layer
-        // back to the root layer and detach the text field's layer.
-        if let oldWindow = attachedWindow,
-           let rootLayer = screenPrevent.layer.superlayer {
-            rootLayer.addSublayer(oldWindow.layer)
-            screenPrevent.layer.removeFromSuperlayer()
-        }
-        // The old window is now fully detached; clear it so a failed
-        // configure below leaves us unattached (retryable, and reported
-        // truthfully by shotOff) rather than pointing at a stale window.
-        self.attachedWindow = nil
-
-        // Use a fresh UITextField to avoid stale layer state.
-        screenPrevent = UITextField()
-
-        // Record the window only if configuration succeeded (or was
-        // intentionally skipped on a macOS host). Recording a failed
-        // attach would trip the `window === attachedWindow` guard above
-        // and permanently block retries for this window — reintroducing
-        // the silent no-op from #105 with a false success return.
-        if configurePreventionScreenshot(window: window) {
-            self.attachedWindow = window
-        }
-    }
 }
 
 #if SWIFT_PACKAGE
