@@ -1,3 +1,4 @@
+import CoreFoundation
 import Flutter
 import UIKit
 
@@ -11,6 +12,9 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private var hostWindow: UIWindow? { hostWindowProvider() }
     private weak var protectedWindow: UIWindow?
     private weak var secureContainer: CALayer?
+    private var needsProtectionRetry = false
+    private var needsRecordingRefresh = false
+    private var hostWindowObserver: CFRunLoopObserver?
     private static var methodChannel: FlutterMethodChannel? = nil
     private static var eventChannel: FlutterEventChannel? = nil
     // The prevention claim owned by the plain screenshotOff()/screenshotOn()
@@ -63,6 +67,10 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         fetchPersistedState()
     }
 
+    deinit {
+        stopObservingHostWindow()
+    }
+
     public static func register(with registrar: FlutterPluginRegistrar) {
         methodChannel = FlutterMethodChannel(name: methodChannelName, binaryMessenger: registrar.messenger())
         eventChannel = FlutterEventChannel(name: eventChannelName, binaryMessenger: registrar.messenger())
@@ -99,8 +107,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
             return true
         }
         disablePreventScreenshot()
-        // Flutter may not have a window or a hosted layer yet. Retry on activation
-        // or the next explicit request, without falling back to the key window.
+        // A pre-warmed engine may have no window or hosted layer yet.
         guard let window = window, let rootLayer = window.layer.superlayer else { return false }
 
         let field = UITextField()
@@ -175,6 +182,10 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private func handleWillResignActive() {
         persistState()
 
+        if overlayClaim {
+            needsProtectionRetry = false
+            updateHostWindowObserver()
+        }
         if isImageOverlayModeEnabled {
             // Temporarily lift screenshot prevention so the overlay image is
             // visible in the app switcher (otherwise the secure text field
@@ -341,13 +352,49 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     @discardableResult
     private func applyEffectivePrevention() -> Bool {
+        defer { updateHostWindowObserver() }
         IOSNoScreenshotPlugin.preventScreenShot =
             IOSNoScreenshotPlugin.independentPrevention || overlayClaim
         guard IOSNoScreenshotPlugin.preventScreenShot else {
+            needsProtectionRetry = false
             disablePreventScreenshot()
             return false
         }
-        return enablePreventScreenshot()
+        let engaged = enablePreventScreenshot()
+        needsProtectionRetry = !engaged
+        return engaged
+    }
+
+    private func updateHostWindowObserver() {
+        guard needsProtectionRetry || needsRecordingRefresh else {
+            stopObservingHostWindow()
+            return
+        }
+        guard hostWindowObserver == nil else { return }
+
+        // A Flutter view can join an already-active window without any scene
+        // or key-window event. Recheck on main run loop turns while work is
+        // pending. The observer doesn't wake an idle run loop.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
+        ) { [weak self] _, _ in
+            guard let self = self, let window = self.hostWindow else { return }
+            if self.needsProtectionRetry, window.layer.superlayer != nil {
+                self.applyEffectivePrevention()
+            }
+            if self.needsRecordingRefresh, window.windowScene != nil {
+                self.refreshRecordingState()
+            }
+        }
+        hostWindowObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private func stopObservingHostWindow() {
+        if let observer = hostWindowObserver {
+            CFRunLoopObserverInvalidate(observer)
+            hostWindowObserver = nil
+        }
     }
 
     // Returns whether protection actually engaged. The requested claim is
@@ -586,10 +633,6 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     // MARK: - Screen Recording Detection
 
-    private var isScreenCaptured: Bool {
-        hostWindow?.windowScene?.screen.isCaptured ?? false
-    }
-
     private func startRecordingListening() {
         guard !isRecordingListening else { return }
         isRecordingListening = true
@@ -600,10 +643,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
             name: UIScreen.capturedDidChangeNotification,
             object: nil
         )
-        // Check initial state
-        isScreenRecording = isScreenCaptured
-
-        updateSharedPreferencesState("")
+        refreshRecordingState()
     }
 
     private func stopRecordingListening() {
@@ -617,13 +657,24 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         )
 
         isScreenRecording = false
+        needsRecordingRefresh = false
+        updateHostWindowObserver()
         updateSharedPreferencesState("")
     }
 
     @objc private func screenCapturedDidChange() {
-        isScreenRecording = isScreenCaptured
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        updateSharedPreferencesState("", timestamp: nowMs)
+        refreshRecordingState(timestamp: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    private func refreshRecordingState(timestamp: Int64 = 0) {
+        guard isRecordingListening else { return }
+        let screen = hostWindow?.windowScene?.screen
+        needsRecordingRefresh = screen == nil
+        if let screen = screen {
+            isScreenRecording = screen.isCaptured
+        }
+        updateHostWindowObserver()
+        updateSharedPreferencesState("", timestamp: timestamp)
     }
 
     @objc private func screenshotDetected() {
