@@ -12,8 +12,9 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private var hostWindow: UIWindow? { hostWindowProvider() }
     private weak var protectedWindow: UIWindow?
     private weak var secureContainer: CALayer?
-    private var needsProtectionRetry = false
-    private var needsRecordingRefresh = false
+    private let screenForWindow: (UIWindow) -> UIScreen?
+    private(set) var recordingScreen: UIScreen?
+    private var protectionEngaged = false
     private var hostWindowObserver: CFRunLoopObserver?
     private static var methodChannel: FlutterMethodChannel? = nil
     private static var eventChannel: FlutterEventChannel? = nil
@@ -21,24 +22,21 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // pair. An active overlay mode holds its own claim; the secure field is
     // engaged while EITHER claim is held (see applyEffectivePrevention), so
     // releasing one claim never drops protection the other still demands.
-    private static var independentPrevention: Bool = false
-
-    // EFFECTIVE prevention state (independent claim OR overlay claim). On a
-    // macOS host prevention can never engage (see isiOSAppOnMac), so clamp
-    // to false at the source — writers would otherwise persist and broadcast
-    // is_screenshot_on: true for protection that isn't active. toggleScreenshot
-    // reads the independent claim (and is short-circuited on macOS hosts), so
-    // the toggle direction never depends on this clamp. Assigning inside
-    // didSet does not re-trigger the observer.
-    private static var preventScreenShot: Bool = false {
-        didSet {
-            if isiOSAppOnMac && preventScreenShot {
-                preventScreenShot = false
-            }
-        }
+    private var independentPrevention = false
+    private var protectionRequested: Bool {
+        !Self.isiOSAppOnMac && (independentPrevention || overlayClaim)
     }
+
+    private var shouldProtectWindow: Bool {
+        protectionRequested && overlayAbsent
+    }
+
+    private var overlayAbsent: Bool {
+        screenImage == nil && blurOverlayView == nil && colorOverlayView == nil
+    }
+
     private var eventSink: FlutterEventSink? = nil
-    private var lastSharedPreferencesState: String = ""
+    private(set) var lastSharedPreferencesState: String = ""
     private var hasSharedPreferencesChanged: Bool = false
     private var isImageOverlayModeEnabled: Bool = false
     private var isBlurOverlayModeEnabled: Bool = false
@@ -61,7 +59,11 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     private static let eventChannelName = "com.flutterplaza.no_screenshot_streams"
     private static let screenshotPathPlaceholder = "screenshot_path_placeholder"
 
-    init(hostWindowProvider: @escaping () -> UIWindow?) {
+    init(
+        screenForWindow: @escaping (UIWindow) -> UIScreen? = { $0.windowScene?.screen },
+        hostWindowProvider: @escaping () -> UIWindow?
+    ) {
+        self.screenForWindow = screenForWindow
         self.hostWindowProvider = hostWindowProvider
         super.init()
         fetchPersistedState()
@@ -98,17 +100,17 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         return false
     }()
 
+    private func isProtected(_ window: UIWindow) -> Bool {
+        guard let container = secureContainer else { return false }
+        return window === protectedWindow && window.layer.superlayer === container
+    }
+
     private func enablePreventScreenshot() -> Bool {
-        let window = hostWindow
-        if let window = window,
-           window === protectedWindow,
-           let container = secureContainer,
-           window.layer.superlayer === container {
-            return true
-        }
+        // Keep the previous window secure during transient Flutter view detachment.
+        guard let window = hostWindow else { return false }
+        if isProtected(window) { return true }
+        guard let rootLayer = window.layer.superlayer else { return false }
         disablePreventScreenshot()
-        // A pre-warmed engine may have no window or hosted layer yet.
-        guard let window = window, let rootLayer = window.layer.superlayer else { return false }
 
         let field = UITextField()
         field.semanticContentAttribute = .forceLeftToRight  // RTL fix
@@ -152,8 +154,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         protectedWindow = nil
     }
 
-    private func enableImageScreen(named: String) {
-        guard let window = hostWindow else { return }
+    private func enableImageScreen(in window: UIWindow, named: String) {
         let imageView = UIImageView(frame: window.bounds)
         imageView.image = UIImage(named: named)
         imageView.isUserInteractionEnabled = false
@@ -179,29 +180,23 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // show/hide pair covers both the app-switcher peek and the full
     // background → foreground round-trip without double-showing the overlay.
 
-    private func handleWillResignActive() {
+    func handleWillResignActive() {
         persistState()
 
-        if overlayClaim {
-            needsProtectionRetry = false
-            updateHostWindowObserver()
-        }
+        // Install the overlay before lifting protection. A native presentation
+        // may have detached Flutter, or rendering the blur may fail.
+        guard overlayClaim, overlayAbsent, let window = hostWindow else { return }
         if isImageOverlayModeEnabled {
-            // Temporarily lift screenshot prevention so the overlay image is
-            // visible in the app switcher (otherwise the secure text field
-            // would show a blank screen).
-            disablePreventScreenshot()
-            enableImageScreen(named: "NoScreenshotImage")
+            enableImageScreen(in: window, named: "NoScreenshotImage")
         } else if isBlurOverlayModeEnabled {
-            disablePreventScreenshot()
-            enableBlurScreen(radius: blurRadius)
+            enableBlurScreen(in: window, radius: blurRadius)
         } else if isColorOverlayModeEnabled {
-            disablePreventScreenshot()
-            enableColorScreen(color: colorValue)
+            enableColorScreen(in: window, color: colorValue)
         }
+        applyEffectivePrevention()
     }
 
-    private func handleDidBecomeActive() {
+    func handleDidBecomeActive() {
         // Remove overlays FIRST.
         if isImageOverlayModeEnabled {
             disableImageScreen()
@@ -241,14 +236,14 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     func persistState() {
         // Persist the state when changed
-        UserDefaults.standard.set(IOSNoScreenshotPlugin.preventScreenShot, forKey: IOSNoScreenshotPlugin.preventScreenShotKey)
-        UserDefaults.standard.set(IOSNoScreenshotPlugin.independentPrevention, forKey: IOSNoScreenshotPlugin.independentPreventionKey)
+        UserDefaults.standard.set(protectionRequested, forKey: IOSNoScreenshotPlugin.preventScreenShotKey)
+        UserDefaults.standard.set(independentPrevention, forKey: IOSNoScreenshotPlugin.independentPreventionKey)
         UserDefaults.standard.set(isImageOverlayModeEnabled, forKey: IOSNoScreenshotPlugin.imageOverlayModeKey)
         UserDefaults.standard.set(isBlurOverlayModeEnabled, forKey: IOSNoScreenshotPlugin.blurOverlayModeKey)
         UserDefaults.standard.set(blurRadius, forKey: IOSNoScreenshotPlugin.blurRadiusKey)
         UserDefaults.standard.set(isColorOverlayModeEnabled, forKey: IOSNoScreenshotPlugin.colorOverlayModeKey)
         UserDefaults.standard.set(colorValue, forKey: IOSNoScreenshotPlugin.colorValueKey)
-        print("Persisted state: \(IOSNoScreenshotPlugin.preventScreenShot), imageOverlay: \(isImageOverlayModeEnabled), blurOverlay: \(isBlurOverlayModeEnabled), blurRadius: \(blurRadius), colorOverlay: \(isColorOverlayModeEnabled), colorValue: \(colorValue)")
+        print("Persisted state: \(protectionRequested), imageOverlay: \(isImageOverlayModeEnabled), blurOverlay: \(isBlurOverlayModeEnabled), blurRadius: \(blurRadius), colorOverlay: \(isColorOverlayModeEnabled), colorValue: \(colorValue)")
         updateSharedPreferencesState("")
     }
 
@@ -263,19 +258,19 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         colorValue = UserDefaults.standard.integer(forKey: IOSNoScreenshotPlugin.colorValueKey)
         if colorValue == 0 { colorValue = 0xFF000000 }
         if UserDefaults.standard.object(forKey: IOSNoScreenshotPlugin.independentPreventionKey) != nil {
-            IOSNoScreenshotPlugin.independentPrevention =
+            independentPrevention =
                 UserDefaults.standard.bool(forKey: IOSNoScreenshotPlugin.independentPreventionKey)
         } else {
             // Migrate from versions that persisted only the effective state:
             // prevention held without an overlay was independent. Persist
             // immediately so migration is one-shot and can never re-run
             // against a later overlay flag (which would drop the claim).
-            IOSNoScreenshotPlugin.independentPrevention = legacyEffective && !overlayClaim
-            UserDefaults.standard.set(IOSNoScreenshotPlugin.independentPrevention,
+            independentPrevention = legacyEffective && !overlayClaim
+            UserDefaults.standard.set(independentPrevention,
                                       forKey: IOSNoScreenshotPlugin.independentPreventionKey)
         }
         applyEffectivePrevention()
-        print("Fetched state: \(IOSNoScreenshotPlugin.preventScreenShot), independent: \(IOSNoScreenshotPlugin.independentPrevention), imageOverlay: \(isImageOverlayModeEnabled), blurOverlay: \(isBlurOverlayModeEnabled), blurRadius: \(blurRadius), colorOverlay: \(isColorOverlayModeEnabled), colorValue: \(colorValue)")
+        print("Fetched state: \(protectionRequested), independent: \(independentPrevention), imageOverlay: \(isImageOverlayModeEnabled), blurOverlay: \(isBlurOverlayModeEnabled), blurRadius: \(blurRadius), colorOverlay: \(isColorOverlayModeEnabled), colorValue: \(colorValue)")
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -309,7 +304,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
             // shotOff() and poison the persisted/stream state.
             if IOSNoScreenshotPlugin.isiOSAppOnMac {
                 result(false)
-            } else if IOSNoScreenshotPlugin.independentPrevention {
+            } else if independentPrevention {
                 shotOn()
                 result(true)
             } else {
@@ -352,37 +347,48 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     @discardableResult
     private func applyEffectivePrevention() -> Bool {
-        defer { updateHostWindowObserver() }
-        IOSNoScreenshotPlugin.preventScreenShot =
-            IOSNoScreenshotPlugin.independentPrevention || overlayClaim
-        guard IOSNoScreenshotPlugin.preventScreenShot else {
-            needsProtectionRetry = false
+        let engaged: Bool
+        if shouldProtectWindow {
+            engaged = enablePreventScreenshot()
+        } else {
             disablePreventScreenshot()
-            return false
+            engaged = false
         }
-        let engaged = enablePreventScreenshot()
-        needsProtectionRetry = !engaged
+        if protectionEngaged != engaged {
+            protectionEngaged = engaged
+            updateSharedPreferencesState("")
+        }
+        updateHostWindowObserver()
         return engaged
     }
 
+    private func needsProtectionUpdate(for window: UIWindow?) -> Bool {
+        guard let window = window, window.layer.superlayer != nil else {
+            // Publish detachment once, without stripping the old secure layer.
+            return protectionEngaged
+        }
+        return !protectionEngaged || !isProtected(window)
+    }
+
     private func updateHostWindowObserver() {
-        guard needsProtectionRetry || needsRecordingRefresh else {
+        guard shouldProtectWindow || isRecordingListening else {
             stopObservingHostWindow()
             return
         }
         guard hostWindowObserver == nil else { return }
 
-        // A Flutter view can join an already-active window without any scene
-        // or key-window event. Recheck on main run loop turns while work is
-        // pending. The observer doesn't wake an idle run loop.
+        // A pre-warmed engine can attach or move between active windows
+        // without a scene event. Only do work when the host changes or
+        // protection is pending. This observer never wakes an idle run loop.
         let observer = CFRunLoopObserverCreateWithHandler(
             nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
         ) { [weak self] _, _ in
-            guard let self = self, let window = self.hostWindow else { return }
-            if self.needsProtectionRetry, window.layer.superlayer != nil {
+            guard let self = self else { return }
+            let window = self.hostWindow
+            if self.shouldProtectWindow && self.needsProtectionUpdate(for: window) {
                 self.applyEffectivePrevention()
             }
-            if self.needsRecordingRefresh, window.windowScene != nil {
+            if self.isRecordingListening, self.recordingScreen !== window.flatMap(self.screenForWindow) {
                 self.refreshRecordingState()
             }
         }
@@ -401,14 +407,14 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // persisted even on failure so the next lifecycle attach self-heals,
     // but the caller is told the truth about right now (#105).
     private func shotOff() -> Bool {
-        IOSNoScreenshotPlugin.independentPrevention = true
+        independentPrevention = true
         let engaged = applyEffectivePrevention()
         persistState()
         return engaged
     }
 
     private func shotOn() {
-        IOSNoScreenshotPlugin.independentPrevention = false
+        independentPrevention = false
         applyEffectivePrevention()
         persistState()
     }
@@ -469,8 +475,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
     // creating a new context on every blur-overlay call.
     private static let ciContext = CIContext()
 
-    private func enableBlurScreen(radius: Double) {
-        guard let window = hostWindow else { return }
+    private func enableBlurScreen(in window: UIWindow, radius: Double) {
 
         // Capture the current window content as a snapshot.
         let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
@@ -600,8 +605,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         persistState()
     }
 
-    private func enableColorScreen(color: Int) {
-        guard let window = hostWindow else { return }
+    private func enableColorScreen(in window: UIWindow, color: Int) {
         let a = CGFloat((color >> 24) & 0xFF) / 255.0
         let r = CGFloat((color >> 16) & 0xFF) / 255.0
         let g = CGFloat((color >> 8) & 0xFF) / 255.0
@@ -657,7 +661,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
         )
 
         isScreenRecording = false
-        needsRecordingRefresh = false
+        recordingScreen = nil
         updateHostWindowObserver()
         updateSharedPreferencesState("")
     }
@@ -668,11 +672,9 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     private func refreshRecordingState(timestamp: Int64 = 0) {
         guard isRecordingListening else { return }
-        let screen = hostWindow?.windowScene?.screen
-        needsRecordingRefresh = screen == nil
-        if let screen = screen {
-            isScreenRecording = screen.isCaptured
-        }
+        let screen = hostWindow.flatMap(screenForWindow)
+        recordingScreen = screen
+        isScreenRecording = screen?.isCaptured ?? false
         updateHostWindowObserver()
         updateSharedPreferencesState("", timestamp: timestamp)
     }
@@ -685,7 +687,7 @@ public class IOSNoScreenshotPlugin: NSObject, FlutterPlugin, FlutterStreamHandle
 
     private func updateSharedPreferencesState(_ screenshotData: String, timestamp: Int64 = 0, sourceApp: String = "") {
         let map: [String: Any] = [
-            "is_screenshot_on": IOSNoScreenshotPlugin.preventScreenShot,
+            "is_screenshot_on": protectionEngaged,
             "screenshot_path": screenshotData,
             "was_screenshot_taken": !screenshotData.isEmpty,
             "is_screen_recording": isScreenRecording,
